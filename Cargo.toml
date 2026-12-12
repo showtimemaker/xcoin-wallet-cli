@@ -1,6 +1,6 @@
 [package]
 name = "xcoin-wallet-cli"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 
 [dependencies]
@@ -9,7 +9,7 @@ hex = "0.4"
 rpassword = "7"
 serde_json = "1"
 zeroize = "1.9"
-xcoin-wallet-rust = { git = "https://github.com/showtimemaker/xcoin-wallet-rust", tag = "v1.0.0" }
+xcoin-wallet-rust = { git = "https://github.com/showtimemaker/xcoin-wallet-rust", tag = "v1.0.1" }
 
 [dev-dependencies]
 tempfile = "3"

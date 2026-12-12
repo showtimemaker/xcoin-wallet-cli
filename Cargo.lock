@@ -1842,7 +1842,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xcoin-wallet-cli"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "clap",
  "hex",
@@ -1855,8 +1855,8 @@ dependencies = [
 
 [[package]]
 name = "xcoin-wallet-rust"
-version = "1.0.0"
-source = "git+https://github.com/showtimemaker/xcoin-wallet-rust?tag=v1.0.0#921d517b25ff13859ecf7ca202aa0df9885e75cd"
+version = "1.0.1"
+source = "git+https://github.com/showtimemaker/xcoin-wallet-rust?tag=v1.0.1#71af0d41c7b17f60e04f0b2b54344288cb5c7ed8"
 dependencies = [
  "aes",
  "base64 0.22.1",

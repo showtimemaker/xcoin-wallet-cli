@@ -509,11 +509,21 @@ fn read_passphrase(cli: &Cli, prompt: &str) -> Result<String, String> {
     }
 }
 
+/// The NEW passphrase for `restore` / `card-init`. `--new-passphrase-fd` is the
+/// documented name for it and wins; `--passphrase-fd` is still honoured so
+/// scripts written against the older behaviour keep working. When neither is
+/// given and there is no terminal, there is nowhere left to read a passphrase
+/// from and the wallet would be written with no passphrase at all -- say so
+/// loudly rather than doing it silently.
 fn new_passphrase(cli: &Cli) -> Result<String, String> {
-    if cli.passphrase_fd.is_some() {
-        return read_passphrase(cli, "Wallet passphrase: ");
+    if let Some(fd) = cli.new_passphrase_fd.or(cli.passphrase_fd) {
+        return read_passphrase_fd(fd);
     }
     if !io::stdin().is_terminal() {
+        eprintln!(
+            "warning: no passphrase was supplied, so this wallet is written UNENCRYPTED \
+             (anyone holding the file can spend it); pass --new-passphrase-fd N to encrypt it"
+        );
         return Ok(String::new());
     }
     let first = rpassword::prompt_password("New wallet passphrase (enter for no passphrase): ")
@@ -816,6 +826,162 @@ struct ScanOutcome {
     pending: Vec<PendingUtxo>,
 }
 
+/// How many extra explorer scans to make when the scan came back from a backend
+/// that trails the advertised chain tip. Bounded so a persistently lagging
+/// backend cannot turn one `balance` into an unbounded number of requests.
+const STALE_SCAN_RETRIES: u8 = 2;
+
+/// The chain height the backend advertises as its tip, or `None` when it cannot
+/// be read. Only the explorer has a separately published tip; a node's own
+/// `scantxoutset` height is by definition the height it scanned at.
+fn advertised_tip(backend: &Backend) -> Option<u32> {
+    match backend {
+        Backend::Explorer(_) => backend
+            .call("getblockchaininfo", &[], Duration::from_secs(60))
+            .ok()
+            .and_then(|result| parse_json_u32(result.get("blocks"))),
+        Backend::Node(_) => None,
+    }
+}
+
+/// One pass of the explorer scan: both address forms, plus the mempool view.
+fn scan_explorer_backend(
+    rpc: &ExplorerRpc,
+    derived: &xcoin_wallet_rust::DerivedAddress,
+) -> Result<(Vec<Utxo>, u32, Vec<PendingUtxo>), String> {
+    let mut utxos = Vec::new();
+    let mut height = 0u32;
+    let mut pending = Vec::new();
+    for (address, kind, script) in [
+        (
+            derived.two_leaf_address.as_str(),
+            "two_leaf",
+            derived.two_leaf_script_pubkey.as_slice(),
+        ),
+        (
+            derived.carried_address.as_str(),
+            "carried",
+            derived.carried_script_pubkey.as_slice(),
+        ),
+    ] {
+        let result = rpc
+            .scan_address(address)
+            .map_err(|error| error.to_string())?;
+        height = height.max(parse_json_u32(result.get("height")).unwrap_or(0));
+        let rows = result
+            .get("unspents")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for row in rows {
+            let txid = row
+                .get("txid")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let vout = row.get("vout").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let amount =
+                parse_utxo_amount(row.get("amount").unwrap_or(&Value::String("0".to_string())))?;
+            let confirmations = parse_json_u32(row.get("confirmations"));
+            let coinbase = row
+                .get("coinbase")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            utxos.push(Utxo {
+                txid,
+                vout,
+                amount,
+                script_pubkey: hex::encode(script),
+                height: parse_json_u32(row.get("height")),
+                confirmations,
+                coinbase,
+                kind: Some(kind.to_string()),
+            });
+        }
+        // Mempool view: payments to us that have not confirmed yet, and
+        // confirmed UTXOs that a pending transaction is already spending.
+        for (key, spent) in [("pending_received", false), ("pending_spent", true)] {
+            if let Some(rows) = result.get(key).and_then(Value::as_array) {
+                for row in rows {
+                    pending.push(PendingUtxo {
+                        txid: row
+                            .get("txid")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        vout: row.get("vout").and_then(Value::as_u64).unwrap_or(0) as u32,
+                        amount: Satoshis(
+                            row.get("amount_sats").and_then(Value::as_u64).unwrap_or(0),
+                        ),
+                        spent,
+                    });
+                }
+            }
+        }
+    }
+    Ok((utxos, height, pending))
+}
+
+/// One pass of the node scan: `scantxoutset` over both script forms.
+fn scan_node_backend(
+    rpc: &NodeRpc,
+    derived: &xcoin_wallet_rust::DerivedAddress,
+) -> Result<(Vec<Utxo>, u32), String> {
+    let descriptors = [
+        format!("raw({})", hex::encode(&derived.two_leaf_script_pubkey)),
+        format!("raw({})", hex::encode(&derived.carried_script_pubkey)),
+    ];
+    let result = rpc
+        .call(
+            "scantxoutset",
+            &[json!("start"), json!(descriptors)],
+            Duration::from_secs(300),
+        )
+        .map_err(|error| error.to_string())?;
+    let height = parse_json_u32(result.get("height")).unwrap_or(0);
+    let rows = result
+        .get("unspents")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut utxos = Vec::new();
+    for row in rows {
+        let txid = row
+            .get("txid")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let vout = row.get("vout").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let amount =
+            parse_utxo_amount(row.get("amount").unwrap_or(&Value::String("0".to_string())))?;
+        let spk = row
+            .get("scriptPubKey")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let kind = if spk == hex::encode(&derived.carried_script_pubkey) {
+            "carried"
+        } else {
+            "two_leaf"
+        };
+        let coinbase = row
+            .get("coinbase")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        utxos.push(Utxo {
+            txid,
+            vout,
+            amount,
+            script_pubkey: spk,
+            height: parse_json_u32(row.get("height")),
+            confirmations: parse_json_u32(row.get("confirmations")),
+            coinbase,
+            kind: Some(kind.to_string()),
+        });
+    }
+    Ok((utxos, height))
+}
+
 fn scan_wallet(
     cli: &Cli,
     wallet: &Wallet,
@@ -825,141 +991,98 @@ fn scan_wallet(
     let derived = wallet
         .derive_address(index)
         .map_err(|error| error.to_string())?;
-    let mut utxos = Vec::new();
-    let mut height = 0u32;
-    let mut pending = Vec::new();
 
-    match backend {
+    let (utxos, height, pending) = match backend {
         Backend::Node(rpc) => {
-            let descriptors = [
-                format!("raw({})", hex::encode(&derived.two_leaf_script_pubkey)),
-                format!("raw({})", hex::encode(&derived.carried_script_pubkey)),
-            ];
-            let result = rpc
-                .call(
-                    "scantxoutset",
-                    &[json!("start"), json!(descriptors)],
-                    Duration::from_secs(300),
-                )
-                .map_err(|error| error.to_string())?;
-            height = parse_json_u32(result.get("height")).unwrap_or(0);
-            let rows = result
-                .get("unspents")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            for row in rows {
-                let txid = row
-                    .get("txid")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let vout = row.get("vout").and_then(Value::as_u64).unwrap_or(0) as u32;
-                let amount = parse_utxo_amount(
-                    row.get("amount").unwrap_or(&Value::String("0".to_string())),
-                )?;
-                let spk = row
-                    .get("scriptPubKey")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let kind = if spk == hex::encode(&derived.carried_script_pubkey) {
-                    "carried"
-                } else {
-                    "two_leaf"
-                };
-                let coinbase = row
-                    .get("coinbase")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                utxos.push(Utxo {
-                    txid,
-                    vout,
-                    amount,
-                    script_pubkey: spk.to_string(),
-                    height: parse_json_u32(row.get("height")),
-                    confirmations: parse_json_u32(row.get("confirmations")),
-                    coinbase,
-                    kind: Some(kind.to_string()),
-                });
-            }
+            // A node scans its own UTXO set, so its height is the height it
+            // scanned at and there is nothing to reconcile.
+            let (utxos, height) = scan_node_backend(rpc, &derived)?;
+            (utxos, height, Vec::new())
         }
         Backend::Explorer(rpc) => {
-            for (address, kind, script) in [
-                (
-                    derived.two_leaf_address.as_str(),
-                    "two_leaf",
-                    derived.two_leaf_script_pubkey.as_slice(),
-                ),
-                (
-                    derived.carried_address.as_str(),
-                    "carried",
-                    derived.carried_script_pubkey.as_slice(),
-                ),
-            ] {
-                let result = rpc
-                    .scan_address(address)
-                    .map_err(|error| error.to_string())?;
-                height = height.max(parse_json_u32(result.get("height")).unwrap_or(0));
-                let rows = result
-                    .get("unspents")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                for row in rows {
-                    let txid = row
-                        .get("txid")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    let vout = row.get("vout").and_then(Value::as_u64).unwrap_or(0) as u32;
-                    let amount = parse_utxo_amount(
-                        row.get("amount").unwrap_or(&Value::String("0".to_string())),
-                    )?;
-                    let confirmations = parse_json_u32(row.get("confirmations"));
-                    let coinbase = row
-                        .get("coinbase")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    utxos.push(Utxo {
-                        txid,
-                        vout,
-                        amount,
-                        script_pubkey: hex::encode(script),
-                        height: parse_json_u32(row.get("height")),
-                        confirmations,
-                        coinbase,
-                        kind: Some(kind.to_string()),
-                    });
+            // The public explorer is fronted by several nodes that can be a block
+            // or two apart, so one scan can be served by a backend that is already
+            // behind the tip -- which right after a broadcast looks exactly like
+            // "my transaction vanished". Re-scan while the scan trails the tip so
+            // the balances reported are the freshest view we can actually get.
+            let mut attempt = 0u8;
+            loop {
+                let scanned = scan_explorer_backend(rpc, &derived)?;
+                let tip = match advertised_tip(backend) {
+                    Some(tip) => tip,
+                    // No tip to compare against: the scan stands on its own.
+                    None => break scanned,
+                };
+                if scanned.1 >= tip || attempt >= STALE_SCAN_RETRIES {
+                    break scanned;
                 }
-                // Mempool view: payments to us that have not confirmed yet, and
-                // confirmed UTXOs that a pending transaction is already spending.
-                for (key, spent) in [("pending_received", false), ("pending_spent", true)] {
-                    if let Some(rows) = result.get(key).and_then(Value::as_array) {
-                        for row in rows {
-                            pending.push(PendingUtxo {
-                                txid: row
-                                    .get("txid")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default()
-                                    .to_string(),
-                                vout: row.get("vout").and_then(Value::as_u64).unwrap_or(0) as u32,
-                                amount: Satoshis(
-                                    row.get("amount_sats").and_then(Value::as_u64).unwrap_or(0),
-                                ),
-                                spent,
-                            });
-                        }
-                    }
-                }
+                attempt += 1;
+                std::thread::sleep(Duration::from_secs(1));
             }
         }
-    }
+    };
+
     let _ = cli;
     Ok(ScanOutcome {
         utxos,
         height,
         pending,
     })
+}
+
+/// How many times to re-check the explorer's view of the sender after a
+/// broadcast before giving up and saying so. Bounded: this is a courtesy
+/// check, not a confirmation wait.
+const BROADCAST_VISIBLE_RETRIES: u8 = 4;
+
+/// Pause between those re-checks.
+const BROADCAST_VISIBLE_DELAY: Duration = Duration::from_secs(2);
+
+/// True when the explorer's view of `address` already mentions any of `txids`
+/// -- as a confirmed UTXO, or as a pending one.
+fn explorer_view_mentions(
+    rpc: &ExplorerRpc,
+    address: &str,
+    txids: &[String],
+) -> Result<bool, String> {
+    let result = rpc
+        .scan_address(address)
+        .map_err(|error| error.to_string())?;
+    let mentions = |row: &Value| {
+        row.get("txid")
+            .and_then(Value::as_str)
+            .is_some_and(|txid| txids.iter().any(|wanted| wanted == txid))
+    };
+    let seen = ["utxos", "unspents", "pending_received", "pending_spent"]
+        .iter()
+        .any(|key| {
+            result
+                .get(key)
+                .and_then(Value::as_array)
+                .is_some_and(|rows| rows.iter().any(mentions))
+        });
+    Ok(seen)
+}
+
+/// The explorer indexes addresses independently of the block tip, so a
+/// transaction can be accepted for relay and still be missing from the scan a
+/// moment later -- which looks exactly like a lost payment, and has been seen to
+/// send people back to the send button. A node answers `sendrawtransaction`
+/// authoritatively, so this only applies to the explorer backend.
+fn verify_broadcast_visible(backend: &Backend, address: &str, txids: &[String]) -> Option<bool> {
+    let Backend::Explorer(rpc) = backend else {
+        return None;
+    };
+    for attempt in 0..=BROADCAST_VISIBLE_RETRIES {
+        match explorer_view_mentions(rpc, address, txids) {
+            // An unreadable view is not evidence of absence: leave it unset.
+            Err(_) => return None,
+            Ok(true) => return Some(true),
+            Ok(false) if attempt == BROADCAST_VISIBLE_RETRIES => return Some(false),
+            Ok(false) => std::thread::sleep(BROADCAST_VISIBLE_DELAY),
+        }
+    }
+    None
 }
 
 fn feerate_for(backend: &Backend) -> Result<FeeRate, String> {
@@ -1422,7 +1545,9 @@ fn run_send(cli: &Cli, args: &SendArgs) -> Result<(), String> {
         );
     }
     let programmatic = args.yes || args.confirm.is_some();
-    if !programmatic && cli.json {
+    // A dry run broadcasts nothing, so it never needs a confirmation -- not even
+    // under --json, where a script would otherwise be unable to preview at all.
+    if !programmatic && cli.json && !args.dry_run {
         return Err("--json send requires --yes or --confirm <destination>".to_string());
     }
     if !programmatic && !args.dry_run && !io::stdin().is_terminal() {
@@ -1552,7 +1677,15 @@ fn run_send(cli: &Cli, args: &SendArgs) -> Result<(), String> {
         }
     }
 
-    let data = json!({
+    // Only a real broadcast can be invisible; a dry run signs nothing, and a
+    // node has already told us authoritatively that it accepted the transaction.
+    let broadcast_visible = if args.dry_run {
+        None
+    } else {
+        verify_broadcast_visible(&backend, &derived.two_leaf_address, &txids)
+    };
+
+    let mut data = json!({
         "from": derived.two_leaf_address,
         "to": destination,
         "amount": amount.to_xid_string(),
@@ -1564,6 +1697,9 @@ fn run_send(cli: &Cli, args: &SendArgs) -> Result<(), String> {
         "confirmed": programmatic,
         "transactions": plan.len(),
     });
+    if let Some(visible) = broadcast_visible {
+        data["broadcast_visible"] = json!(visible);
+    }
     if cli.json {
         print_json(&data)?;
     } else {
@@ -1577,11 +1713,29 @@ fn run_send(cli: &Cli, args: &SendArgs) -> Result<(), String> {
         if args.dry_run {
             println!("  NOT broadcast (dry run)");
         } else {
-            println!("  Broadcast successful");
-            println!(
-                "  {}",
-                dim("The transaction is in the mempool; balances update once it confirms.")
-            );
+            match broadcast_visible {
+                Some(false) => {
+                    println!("  Broadcast accepted");
+                    println!(
+                        "  {}",
+                        paint(
+                            BOLD_YELLOW,
+                            "but the explorer has not shown it yet -- re-check `balance` shortly"
+                        )
+                    );
+                    println!(
+                        "  {}",
+                        dim("Do not resend: the transaction is already with the network.")
+                    );
+                }
+                _ => {
+                    println!("  Broadcast successful");
+                    println!(
+                        "  {}",
+                        dim("The transaction is in the mempool; balances update once it confirms.")
+                    );
+                }
+            }
         }
         if args.split {
             if plan.len() > 1 {
