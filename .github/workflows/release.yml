@@ -91,23 +91,21 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "dist/${{ matrix.platform }}" artifacts
-          cp target/release/xcoin-wallet-cli "dist/${{ matrix.platform }}/xcoin-wallet-cli"
-          cp README.md LICENSE "dist/${{ matrix.platform }}/"
-          tar -C "dist/${{ matrix.platform }}" \
-            -czf "artifacts/xcoin-wallet-cli-${{ github.ref_name }}-${{ matrix.platform }}.tar.gz" .
+          mkdir -p dist artifacts
+          cp target/release/xcoin-wallet-cli dist/xcoin-wallet-cli
+          tar -C dist \
+            -czf "artifacts/xcoin-wallet-cli-${{ github.ref_name }}-${{ matrix.platform }}.tar.gz" \
+            xcoin-wallet-cli
 
       - name: Package Windows archive
         if: matrix.target == 'windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force "dist/${{ matrix.platform }}" | Out-Null
+          New-Item -ItemType Directory -Force dist | Out-Null
           New-Item -ItemType Directory -Force artifacts | Out-Null
-          Copy-Item target/release/xcoin-wallet-cli.exe "dist/${{ matrix.platform }}/xcoin-wallet-cli.exe"
-          Copy-Item README.md "dist/${{ matrix.platform }}/README.md"
-          Copy-Item LICENSE "dist/${{ matrix.platform }}/LICENSE"
+          Copy-Item target/release/xcoin-wallet-cli.exe dist/xcoin-wallet-cli.exe
           $archive = "artifacts/xcoin-wallet-cli-${{ github.ref_name }}-${{ matrix.platform }}.zip"
-          Compress-Archive -Path "dist/${{ matrix.platform }}/*" -DestinationPath $archive
+          Compress-Archive -Path dist/xcoin-wallet-cli.exe -DestinationPath $archive
 
       - name: Upload release archive
         uses: actions/upload-artifact@v4
