@@ -1,0 +1,170 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            runner: ubuntu-latest
+            target: posix
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            target: posix
+          - platform: macos-x64
+            runner: macos-15-intel
+            target: posix
+          - platform: macos-arm64
+            runner: macos-15
+            target: posix
+          - platform: windows-x64
+            runner: windows-latest
+            target: windows
+          - platform: windows-arm64
+            runner: windows-11-arm
+            target: windows
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Linux PC/SC development libraries
+        if: startsWith(matrix.platform, 'linux-')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpcsclite-dev
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          rustup default stable
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Run tests
+        run: cargo test --locked --all-targets
+
+      - name: Run Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Verify stable release tag
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Release tags must use the format vX.Y.Z (got: $RELEASE_TAG)"
+            exit 1
+          fi
+
+          VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          TAG="${RELEASE_TAG#v}"
+          if [[ "$TAG" != "$VERSION" ]]; then
+            echo "::error::Tag ${RELEASE_TAG} does not match Cargo.toml version ${VERSION}"
+            exit 1
+          fi
+
+      - name: Build release binary
+        run: cargo build --release --locked --bin xcoin-wallet-cli
+
+      - name: Package POSIX archive
+        if: matrix.target == 'posix'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "dist/${{ matrix.platform }}" artifacts
+          cp target/release/xcoin-wallet-cli "dist/${{ matrix.platform }}/xcoin-wallet-cli"
+          cp README.md LICENSE "dist/${{ matrix.platform }}/"
+          tar -C "dist/${{ matrix.platform }}" \
+            -czf "artifacts/xcoin-wallet-cli-${{ github.ref_name }}-${{ matrix.platform }}.tar.gz" .
+
+      - name: Package Windows archive
+        if: matrix.target == 'windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force "dist/${{ matrix.platform }}" | Out-Null
+          New-Item -ItemType Directory -Force artifacts | Out-Null
+          Copy-Item target/release/xcoin-wallet-cli.exe "dist/${{ matrix.platform }}/xcoin-wallet-cli.exe"
+          Copy-Item README.md "dist/${{ matrix.platform }}/README.md"
+          Copy-Item LICENSE "dist/${{ matrix.platform }}/LICENSE"
+          $archive = "artifacts/xcoin-wallet-cli-${{ github.ref_name }}-${{ matrix.platform }}.zip"
+          Compress-Archive -Path "dist/${{ matrix.platform }}/*" -DestinationPath $archive
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcoin-wallet-cli-${{ matrix.platform }}
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: xcoin-wallet-cli-*
+          path: release
+          merge-multiple: true
+
+      - name: Validate and checksum archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive_count="$(find release -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' \) | wc -l | tr -d ' ')"
+          if [[ "$archive_count" != "6" ]]; then
+            echo "::error::Expected 6 platform archives, found ${archive_count}"
+            find release -maxdepth 1 -type f -print
+            exit 1
+          fi
+
+          cd release
+          find . -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' \) -print0 \
+            | sort -z \
+            | xargs -0 sha256sum \
+            | sed 's#  \./#  #' > SHA256SUMS.txt
+
+      - name: Create or update GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber
+          else
+            gh release create "$RELEASE_TAG" release/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --verify-tag \
+              --title "xcoin-wallet-cli ${RELEASE_TAG}" \
+              --notes "Cross-platform CLI binaries for ${RELEASE_TAG}" \
+              --generate-notes
+          fi
