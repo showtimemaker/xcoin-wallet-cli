@@ -18,25 +18,31 @@ concurrency:
 
 jobs:
   test:
-    name: Test (${{ matrix.os }})
+    name: Test (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: linux
+          - platform: linux-x64
             runner: ubuntu-latest
-          - os: macos
-            runner: macos-latest
-          - os: windows
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+          - platform: macos-x64
+            runner: macos-15-intel
+          - platform: macos-arm64
+            runner: macos-15
+          - platform: windows-x64
             runner: windows-latest
+          - platform: windows-arm64
+            runner: windows-11-arm
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
       - name: Install Linux PC/SC development libraries
-        if: matrix.os == 'linux'
+        if: startsWith(matrix.platform, 'linux-')
         run: |
           sudo apt-get update
           sudo apt-get install -y libpcsclite-dev
